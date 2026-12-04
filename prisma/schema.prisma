@@ -174,13 +174,14 @@ model Guest {
   eventId String
   event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
-  passId    String  @unique
-  name      String
-  phone     String?
-  phoneFull String?
-  email     String?
-  category  String  @default("Guest")
-  tier      String  @default("Guest")
+  passId       String    @unique
+  name         String
+  phone        String?
+  phoneFull    String?
+  waRemindedAt DateTime?
+  email        String?
+  category     String    @default("Guest")
+  tier         String    @default("Guest")
 
   partySize Int @default(1)
   partyUsed Int @default(0)
