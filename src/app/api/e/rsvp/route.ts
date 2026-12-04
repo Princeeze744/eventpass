@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { normPhone, generatePassId } from "@/lib/ids";
+import { normPhone, toE164, generatePassId } from "@/lib/ids";
 import { getSessionOrganizerId } from "@/lib/auth";
 import { sendRegistrationEmail } from "@/lib/mailer";
 import { rateLimit, callerIp, tooMany, LIMITS } from "@/lib/rateLimit";
@@ -71,13 +71,40 @@ export async function POST(req: NextRequest) {
   if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
     return NextResponse.json({ error: "Please enter a valid email address." }, { status: 400 });
   }
+
   const cleanPhone = normPhone(phone);
+
+  /* ----------------------------------------------------------------
+     The guest's own number, kept whole.
+
+     cleanPhone stays the matching key - it is what the unique index
+     is on, what find-my-pass searches, and what the WhatsApp webhook
+     looks a guest up by, so it does not change.
+
+     fullPhone is the number as the guest typed it, in E.164. A guest
+     registering from London types +44 7700 900123; the key keeps
+     7700900123, which is also the shape of a Nigerian mobile, so
+     without this their invitation went to a Nigerian stranger.
+
+     Note the asymmetry on purpose: a number we cannot read is
+     refused with an explanation, because this form is filled in by
+     the guest themselves and they can fix it in five seconds. The
+     import is more forgiving, because there the person fixing it is
+     a host with eighty rows and no idea which one is wrong.
+  ---------------------------------------------------------------- */
+  const fullPhone = toE164(phone);
+
   const sessionUserId = await getSessionOrganizerId();
   if (sessionUserId && cleanPhone) {
     await prisma.user.update({ where: { id: sessionUserId }, data: { phone: cleanPhone } }).catch(() => {});
   }
   if (!cleanPhone || cleanPhone.length < 7) {
     return NextResponse.json({ error: "Please enter a valid phone number." }, { status: 400 });
+  }
+  if (!fullPhone) {
+    return NextResponse.json({
+      error: "Please check that phone number. If it is not a Nigerian number, start it with your country code, like +44 7700 900123.",
+    }, { status: 400 });
   }
 
   const existing = await prisma.guest.findFirst({
@@ -87,11 +114,19 @@ export async function POST(req: NextRequest) {
     if (existing.status === "declined") {
       return NextResponse.json({ error: "Your registration was not approved." }, { status: 403 });
     }
+
+    /* A guest the host imported before this column existed, coming
+       back to the form themselves, repairs their own number by
+       registering again. No duplicate, no host involvement. */
+    const patch: { deletedAt?: null; status?: string; phoneFull?: string } = {};
     if (existing.deletedAt) {
-      await prisma.guest.update({
-        where: { id: existing.id },
-        data: { deletedAt: null, status: event.approvalMode === "auto" ? "approved" : "pending" },
-      });
+      patch.deletedAt = null;
+      patch.status = event.approvalMode === "auto" ? "approved" : "pending";
+    }
+    if (existing.phoneFull !== fullPhone) patch.phoneFull = fullPhone;
+
+    if (Object.keys(patch).length) {
+      await prisma.guest.update({ where: { id: existing.id }, data: patch }).catch(() => {});
     }
     return NextResponse.json({ passId: existing.passId });
   }
@@ -130,6 +165,7 @@ export async function POST(req: NextRequest) {
       passId,
       name: String(name).trim().replace(/\s+/g, " ").slice(0, 120),
       phone: cleanPhone,
+      phoneFull: fullPhone,
       email: cleanEmail.slice(0, 200),
       partySize: Math.max(1, Math.min(10, Number(partySize) || 1)),
       status: event.approvalMode === "auto" ? "approved" : "pending",

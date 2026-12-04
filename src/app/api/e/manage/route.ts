@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { canManageEvent } from "@/lib/eventAccess";
+import { normPhone, toE164 } from "@/lib/ids";
 import { sendApprovalEmail, sendReminderEmail } from "@/lib/mailer";
 import { rateLimit, callerIp, tooMany, LIMITS } from "@/lib/rateLimit";
 
@@ -102,11 +103,47 @@ export async function POST(req: NextRequest) {
   if (action === "edit") {
     const data: Record<string, string | number | null> = {};
     if (typeof body.name === "string" && body.name.trim()) data.name = body.name.trim();
-    if (typeof body.phone === "string") data.phone = body.phone.replace(/\D/g, "").slice(-10);
     if (typeof body.tier === "string" && ["Guest","Family","VIP","Vendor"].includes(body.tier)) data.tier = body.tier;
     if (typeof body.table === "string") data.table = body.table.trim() || "TBA";
     if (body.partySize) data.partySize = Math.max(1, Math.min(10, Number(body.partySize)));
     if (typeof body.email === "string") data.email = body.email.trim().toLowerCase() || null;
+
+    /* --------------------------------------------------------------
+       The phone number, done the way the import does it.
+
+       This used to be one line - strip the non-digits, keep the last
+       ten - which is the matching key and nothing else. Two problems
+       came out of that line.
+
+       First, a foreign number edited here lost its country code, so
+       the fix that went out this morning covered guests who arrived by
+       import and quietly did not cover a number a host typed in by
+       hand. Both doors now write phoneFull.
+
+       Second, clearing the field wrote an EMPTY STRING rather than
+       null. Guests on one event cannot share a phone number, and two
+       empty strings are the same value - so blanking the phone on a
+       second guest was refused by the database. Combined with a dialog
+       that ignored the response, that is a save which reports success
+       and does nothing. An empty field is now null, which the unique
+       index ignores however many of them there are.
+    -------------------------------------------------------------- */
+    if (typeof body.phone === "string") {
+      const raw = body.phone.trim();
+      if (!raw) {
+        data.phone = null;
+        data.phoneFull = null;
+      } else {
+        const full = toE164(raw);
+        if (!full) {
+          return NextResponse.json({
+            error: `"${raw}" is not a number we can send to. For a number outside Nigeria include the country code with a plus, like +44 7700 900123.`,
+          }, { status: 400 });
+        }
+        data.phone = normPhone(raw) || null;
+        data.phoneFull = full;
+      }
+    }
 
     /* Scoped to this event. It was updating by guest id alone, which
        meant one valid admin key let the holder rename, re-phone or
@@ -114,12 +151,24 @@ export async function POST(req: NextRequest) {
        to know that guest's id. updateMany takes a where clause the
        way update cannot, so the event is part of the match rather
        than something we check and then forget. */
-    const r = await prisma.guest.updateMany({
-      where: { id: String(body.id), eventId: event.id },
-      data,
-    });
-    if (!r.count) return NextResponse.json({ error: "Guest not found on this event." }, { status: 404 });
-    return NextResponse.json({ ok: true });
+    try {
+      const r = await prisma.guest.updateMany({
+        where: { id: String(body.id), eventId: event.id },
+        data,
+      });
+      if (!r.count) return NextResponse.json({ error: "Guest not found on this event." }, { status: 404 });
+      return NextResponse.json({ ok: true });
+    } catch (e: unknown) {
+      /* P2002 is the unique index. Said plainly, because "500" on a
+         dialog that used to close silently is how we got here. */
+      const code = (e as { code?: string })?.code;
+      if (code === "P2002") {
+        return NextResponse.json({
+          error: "Another guest on this event already has that phone number. Two guests cannot share one number - check the list for a duplicate entry.",
+        }, { status: 409 });
+      }
+      return NextResponse.json({ error: "Could not save that guest. Nothing was changed." }, { status: 500 });
+    }
   }
 
   if (action === "resetCheckin") {

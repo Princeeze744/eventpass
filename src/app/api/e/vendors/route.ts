@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { canManageEvent } from "@/lib/eventAccess";
-import { normPhone, generatePassId } from "@/lib/ids";
+import { normPhone, toE164, generatePassId } from "@/lib/ids";
 import { sendVendorBadgeEmail } from "@/lib/mailer";
 import { rateLimit, callerIp, tooMany, LIMITS } from "@/lib/rateLimit";
 
@@ -36,7 +36,11 @@ export async function POST(req: NextRequest) {
       event: { title: event.title, vendorBrief: event.vendorBrief, loadInTime: event.loadInTime },
       eventDays: evDays.map((d) => ({ id: d.id, label: d.label, dateText: d.dateText, time: d.time })),
       vendors: vendors.map((v) => ({
-        id: v.id, passId: v.passId, name: v.name, phone: v.phone, email: v.email,
+        id: v.id, passId: v.passId, name: v.name,
+        /* show the full number when we have it - a crew chief
+           calling a lighting tech in London needs the +44, and the
+           ten-digit key on its own is not a number anyone can dial */
+        phone: v.phoneFull || v.phone, email: v.email,
         company: v.company, vendorRole: v.vendorRole, callTime: v.callTime,
         vendorNote: v.vendorNote, status: v.status, checkedIn: v.checkedIn,
         days: v.days.sort((a, b) => a.day.position - b.day.position).map((gd) => ({ dayId: gd.dayId, label: gd.day.label, callTime: gd.callTime })),
@@ -46,7 +50,6 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === "add") {
-    const phone = normPhone(body.phone);
     if (!body.name || String(body.name).trim().length < 2) {
       return NextResponse.json({ error: "Enter the vendor name." }, { status: 400 });
     }
@@ -55,12 +58,33 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Enter a valid email address for the vendor." }, { status: 400 });
     }
 
+    /* ------------------------------------------------------------
+       Crew numbers matter as much as guest numbers, and arguably
+       more: a caterer who never gets the call time does not quietly
+       miss a party, they fail to turn up and the event has no food.
+       Vendors are also the most likely people on the list to be
+       foreign - a visiting photographer, a band flown in.
+
+       A vendor's phone is optional, so an empty field is fine. A
+       field with something unreadable in it is not, and is refused
+       here rather than discovered on load-in morning.
+    ------------------------------------------------------------ */
+    const rawPhone = String(body.phone || "").trim();
+    const phone = normPhone(rawPhone);
+    const phoneFull = toE164(rawPhone);
+    if (rawPhone && !phoneFull) {
+      return NextResponse.json({
+        error: `"${rawPhone}" is not a number we can message. For a number outside Nigeria include the country code with a plus, like +44 7700 900123.`,
+      }, { status: 400 });
+    }
+
     const existing = phone ? await prisma.guest.findFirst({ where: { eventId: event.id, phone } }) : null;
     if (existing) {
       await prisma.guest.update({
         where: { id: existing.id },
         data: {
           isVendor: true, tier: "Vendor", status: "approved", deletedAt: null, email: vEmail,
+          ...(phoneFull ? { phoneFull } : {}),
           company: String(body.company || "").trim(),
           vendorRole: String(body.vendorRole || "").trim(),
           callTime: String(body.callTime || "").trim(),
@@ -78,6 +102,7 @@ export async function POST(req: NextRequest) {
         eventId: event.id, passId,
         name: String(body.name).trim(),
         phone: phone || null,
+        phoneFull: phoneFull || null,
         isVendor: true, tier: "Vendor", status: "approved", email: vEmail,
         company: String(body.company || "").trim(),
         vendorRole: String(body.vendorRole || "").trim(),
@@ -116,22 +141,52 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === "update") {
+    /* same treatment on the edit path - a number corrected here was
+       being stripped to its last ten digits and the country code
+       thrown away, exactly as on the add path */
+    let phonePatch: { phone?: string | null; phoneFull?: string | null } = {};
+    if (typeof body.phone === "string") {
+      const raw = body.phone.trim();
+      if (!raw) {
+        /* null rather than an empty string: guests on one event cannot
+           share a phone number, and two empty strings are one value */
+        phonePatch = { phone: null, phoneFull: null };
+      } else {
+        const full = toE164(raw);
+        if (!full) {
+          return NextResponse.json({
+            error: `"${raw}" is not a number we can message. For a number outside Nigeria include the country code with a plus, like +44 7700 900123.`,
+          }, { status: 400 });
+        }
+        phonePatch = { phone: normPhone(raw) || null, phoneFull: full };
+      }
+    }
+
     /* Scoped to this event and to crew. It was updating by id alone,
        so one valid admin key was enough to rewrite a vendor - or any
        guest - at somebody else's event, given only their id. */
-    const r = await prisma.guest.updateMany({
-      where: { id: String(body.id), eventId: event.id, isVendor: true },
-      data: {
-        name: body.name ? String(body.name).trim() : undefined,
-        company: typeof body.company === "string" ? body.company.trim() : undefined,
-        vendorRole: typeof body.vendorRole === "string" ? body.vendorRole.trim() : undefined,
-        callTime: typeof body.callTime === "string" ? body.callTime.trim() : undefined,
-        vendorNote: typeof body.vendorNote === "string" ? body.vendorNote.trim() : undefined,
-        phone: typeof body.phone === "string" ? normPhone(body.phone) : undefined,
-      },
-    });
-    if (!r.count) return NextResponse.json({ error: "Vendor not found on this event." }, { status: 404 });
-    return NextResponse.json({ ok: true });
+    try {
+      const r = await prisma.guest.updateMany({
+        where: { id: String(body.id), eventId: event.id, isVendor: true },
+        data: {
+          name: body.name ? String(body.name).trim() : undefined,
+          company: typeof body.company === "string" ? body.company.trim() : undefined,
+          vendorRole: typeof body.vendorRole === "string" ? body.vendorRole.trim() : undefined,
+          callTime: typeof body.callTime === "string" ? body.callTime.trim() : undefined,
+          vendorNote: typeof body.vendorNote === "string" ? body.vendorNote.trim() : undefined,
+          ...phonePatch,
+        },
+      });
+      if (!r.count) return NextResponse.json({ error: "Vendor not found on this event." }, { status: 404 });
+      return NextResponse.json({ ok: true });
+    } catch (e: unknown) {
+      if ((e as { code?: string })?.code === "P2002") {
+        return NextResponse.json({
+          error: "Someone else on this event already has that phone number. Two people cannot share one number.",
+        }, { status: 409 });
+      }
+      return NextResponse.json({ error: "Could not save that vendor. Nothing was changed." }, { status: 500 });
+    }
   }
 
   if (action === "remove") {
