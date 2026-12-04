@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { normPhone, generatePassId } from "@/lib/ids";
+import { normPhone, toE164, generatePassId } from "@/lib/ids";
 import { canManageEvent } from "@/lib/eventAccess";
+import { rateLimit, callerIp, tooMany, LIMITS } from "@/lib/rateLimit";
 
 const TIERS = ["Guest", "Family", "VIP", "Vendor"];
 
@@ -86,12 +87,37 @@ function readHeader(cells: string[]): ColMap | null {
 
 const looksLikeEmail = (s: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 
+/* ------------------------------------------------------------------
+   Every row's fate, reported back by name.
+
+   Before this, an import of 80 that produced 76 guests said only
+   "76 added, 4 skipped" - and the host went away to export the list
+   and reconcile two spreadsheets by hand to find out who the four
+   were. Half the time they were not failures at all, just guests
+   already on the list.
+
+   Nothing here changes what the import DOES. It changes what it is
+   willing to tell you about it.
+------------------------------------------------------------------ */
+type Row = {
+  line: number;
+  name: string;
+  outcome: "added" | "updated" | "already" | "rejected";
+  reason?: string;
+};
+
 export async function POST(req: NextRequest) {
-  const { slug, adminKey, list, autoApprove } = await req.json();
+  const ip = callerIp(req);
+  const gate = await rateLimit(`import:${ip}`, LIMITS.write.limit, LIMITS.write.window);
+  if (!gate.ok) return tooMany(gate.retryAfter);
+
+  const { slug, adminKey, list, autoApprove } = await req.json().catch(() => ({}));
 
   const event = await prisma.event.findUnique({ where: { slug: String(slug || "") } });
   if (!event) return NextResponse.json({ error: "Event not found." }, { status: 404 });
   if (!(await canManageEvent(event, String(adminKey || "")))) {
+    const guess = await rateLimit(`import-auth:${ip}`, LIMITS.auth.limit, LIMITS.auth.window);
+    if (!guess.ok) return tooMany(guess.retryAfter);
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   if (!list || typeof list !== "string") {
@@ -113,14 +139,26 @@ export async function POST(req: NextRequest) {
 
   let added = 0;
   let updated = 0;
-  let skipped = 0;
+  let already = 0;
+  let rejected = 0;
   let withEmail = 0;
   let withGroup = 0;
+  let noPhone = 0;
+  let repaired = 0;
   const groups = new Set<string>();
-  const errors: string[] = [];
+  const rows: Row[] = [];
+
+  const note = (r: Row) => {
+    rows.push(r);
+    if (r.outcome === "added") added++;
+    else if (r.outcome === "updated") updated++;
+    else if (r.outcome === "already") already++;
+    else rejected++;
+  };
 
   for (let li = start; li < lines.length; li++) {
     const parts = splitLine(lines[li]);
+    const lineNo = li + 1;
 
     const at = (i?: number) => (i === undefined ? "" : (parts[i] || "").trim());
 
@@ -134,19 +172,23 @@ export async function POST(req: NextRequest) {
       email = found ? found.trim().toLowerCase() : "";
     }
 
-    /* phone: mapped column, else the first cell that reads as one */
-    let phone = normPhone(map ? at(map.phone) : (parts[1] || ""));
-    if (!phone) {
+    /* phone: mapped column, else the first cell that reads as one.
+       rawPhone keeps the + and the country code; phone is the
+       ten-digit matching key; phoneFull is what WhatsApp is given. */
+    let rawPhone = (map ? at(map.phone) : (parts[1] || "")).trim();
+    if (!normPhone(rawPhone)) {
+      rawPhone = "";
       for (let i = 0; i < parts.length; i++) {
         if (i === map?.name) continue;
         const cell = parts[i].trim();
         if (looksLikeEmail(cell)) continue;
         if (!/\d/.test(cell)) continue;
         if (cell.replace(/\D/g, "").length < 10) continue;
-        const p = normPhone(cell);
-        if (p) { phone = p; break; }
+        if (normPhone(cell)) { rawPhone = cell; break; }
       }
     }
+    const phone = normPhone(rawPhone);
+    const phoneFull = toE164(rawPhone);
 
     const rawTier = (map ? at(map.tier) : (parts[2] || "")).toLowerCase();
     const tier =
@@ -162,21 +204,33 @@ export async function POST(req: NextRequest) {
 
     /* ------------------------------------------------------------
        The GROUP a guest belongs to - "Standard Chartered Bank",
-       "Arowojobe Family", "Uyi's Friends".
-
-       Real events are seated by affiliation, not one guest at a time,
-       and the group is knowledge only the host has. Carried in on the
-       list, it lets a guest be seated the moment they say yes instead
-       of waiting for someone to remember who they are.
-
-       It is stored in `section`, the same field seating has always
-       stamped from the table, so a group named here and a table
-       section named the same thing are the same group.
+       "Arowojobe Family", "Uyi's Friends". Stored in `section`, the
+       same field seating stamps from the table, so a group named
+       here and a table section named the same thing are one group.
     ------------------------------------------------------------ */
     const group = (map ? at(map.group) : "").trim().slice(0, 60);
 
-    if (!name || name.length < 2) { skipped++; continue; }
-    if (/^(name|guest|guest name|full name)$/i.test(name)) { skipped++; continue; }
+    if (!name || name.length < 2) {
+      note({ line: lineNo, name: name || "(blank)", outcome: "rejected", reason: "no name on this row" });
+      continue;
+    }
+    if (/^(name|guest|guest name|full name)$/i.test(name)) {
+      note({ line: lineNo, name, outcome: "rejected", reason: "looks like a heading, not a guest" });
+      continue;
+    }
+
+    if (rawPhone && !phoneFull) {
+      /* a number we will not guess at - the host needs to see it
+         rather than discover on the day that nobody was messaged */
+      note({
+        line: lineNo,
+        name,
+        outcome: "rejected",
+        reason: `phone "${rawPhone}" not understood - for a foreign number include the country code, e.g. +44…`,
+      });
+      continue;
+    }
+    if (!phone) noPhone++;
 
     const exists = await prisma.guest.findFirst({
       where: {
@@ -188,23 +242,33 @@ export async function POST(req: NextRequest) {
     });
 
     if (exists) {
-      const patch: { deletedAt?: null; email?: string; phone?: string; section?: string } = {};
+      const patch: { deletedAt?: null; email?: string; phone?: string; phoneFull?: string; section?: string } = {};
       if (exists.deletedAt) patch.deletedAt = null;
       if (email && !exists.email) patch.email = email;
       if (phone && !exists.phone) patch.phone = phone;
+      /* repairing a guest imported before the country code was kept -
+         re-uploading the same list is all it takes */
+      if (phoneFull && exists.phoneFull !== phoneFull) patch.phoneFull = phoneFull;
       /* fill a missing group, never overwrite one - an existing value
          may be the section of the table they are already sitting at,
          and a re-import must not move anybody */
       if (group && !String(exists.section || "").trim()) patch.section = group;
+
       if (Object.keys(patch).length) {
         await prisma.guest.update({ where: { id: exists.id }, data: patch });
-        if (patch.email) { updated++; withEmail++; }
-        else if (patch.phone) updated++;
-        else if (patch.section) updated++;
+        if (patch.email) withEmail++;
         if (patch.section) { withGroup++; groups.add(group); }
-        if (patch.deletedAt === null) added++;
+        if (patch.phoneFull) repaired++;
+        note({
+          line: lineNo,
+          name,
+          outcome: "updated",
+          reason: patch.phoneFull && Object.keys(patch).length === 1
+            ? "international number repaired"
+            : "already on the list - details filled in",
+        });
       } else {
-        skipped++;
+        note({ line: lineNo, name, outcome: "already", reason: "already on the list, nothing to change" });
       }
       continue;
     }
@@ -219,6 +283,7 @@ export async function POST(req: NextRequest) {
           passId,
           name,
           phone: phone || null,
+          phoneFull: phoneFull || null,
           email: email || null,
           tier: TIERS.includes(tier) ? tier : "Guest",
           partySize,
@@ -227,25 +292,40 @@ export async function POST(req: NextRequest) {
           status: autoApprove ? "approved" : "pending",
         },
       });
-      added++;
+      note({ line: lineNo, name, outcome: "added" });
       if (email) withEmail++;
       if (group) { withGroup++; groups.add(group); }
     } catch {
-      errors.push(name);
-      skipped++;
+      note({
+        line: lineNo,
+        name,
+        outcome: "rejected",
+        reason: "could not be saved - this number may already belong to another guest on this event",
+      });
     }
   }
+
+  const problems = rows.filter((r) => r.outcome === "rejected");
 
   return NextResponse.json({
     added,
     updated,
-    skipped,
+    already,
+    rejected,
+    /* kept for anything still reading the old shape */
+    skipped: already + rejected,
     withEmail,
     withGroup,
+    noPhone,
+    repaired,
     groups: Array.from(groups).slice(0, 20),
     headerDetected: Boolean(map),
     groupDetected: Boolean(map && map.group !== undefined),
     total: lines.length - start,
-    errors: errors.slice(0, 5),
+    /* the list the host actually needs - every row that did not become
+       a new guest, with its line number and the reason */
+    problems: problems.slice(0, 200),
+    duplicates: rows.filter((r) => r.outcome === "already").map((r) => r.name).slice(0, 200),
+    rows: rows.slice(0, 500),
   });
 }

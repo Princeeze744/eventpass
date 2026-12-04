@@ -36,23 +36,43 @@ export function whatsappDiagnostics() {
 }
 
 /* ------------------------------------------------------------------
-   Nigerian phone normalisation.
+   Phone normalisation.
 
    The client's CSV will contain every shape a human can type:
      08030000000 / 0803 000 0000 / +2348030000000 / 2348030000000
      234-803-000-0000 / 8030000000 / '08030000000 (Excel quote)
    WhatsApp wants digits only, full international, no plus:
      2348030000000
+
+   A LEADING + CHANGES EVERYTHING, and is handled first.
+
+   Without that, a number arriving as +447700900123 lost its 44
+   upstream, came in here as 7700900123 - ten digits beginning with 7,
+   indistinguishable from a Nigerian mobile - and was rebuilt as
+   2347700900123. A British guest's invitation, addressed to a
+   Nigerian stranger, billed to us.
+
+   A + means the country was stated rather than inferred. There is
+   nothing to work out, and guessing can only make it wrong.
 ------------------------------------------------------------------ */
 export function normalizePhone(raw: string | null | undefined): string | null {
   if (!raw) return null;
 
+  const s = String(raw).trim();
+
   // keep digits only - kills +, spaces, dashes, brackets, Excel quotes
-  let d = String(raw).replace(/\D/g, "");
+  let d = s.replace(/\D/g, "");
   if (!d) return null;
 
   // 00234... international prefix
   if (d.startsWith("00")) d = d.slice(2);
+
+  /* Stated country - trust it and stop. This is what every number
+     from Guest.phoneFull looks like, and it is the only branch a
+     non-Nigerian number should ever reach. */
+  if (s.startsWith("+") || s.trim().startsWith("00")) {
+    return d.length >= 8 && d.length <= 15 ? d : null;
+  }
 
   // already 234XXXXXXXXXX (13 digits)
   if (d.startsWith("234") && d.length === 13) return d;

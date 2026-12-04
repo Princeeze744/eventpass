@@ -38,9 +38,39 @@ type Row = {
   id: string;
   name: string;
   phone: string | null;
+  phoneFull: string | null;
   passId: string;
   waStatus: string;
 };
+
+/* ------------------------------------------------------------------
+   WHICH NUMBER WE DIAL.
+
+   phoneFull first, phone second, and the order is the whole fix.
+
+   `phone` is the matching key: the last ten digits, which is what
+   makes a guest findable however their number was typed. For a
+   Nigerian number those ten digits are the entire number bar the
+   leading zero, so normalizePhone rebuilds 234 in front of it and
+   nothing is lost - which is why every Nigerian guest on the
+   platform has always worked and nobody noticed anything missing.
+
+   For a foreign number those ten digits are the number AFTER the
+   country code. +44 7700 900123 is stored as 7700900123, and ten
+   digits starting with 7 is also the shape of a Nigerian mobile.
+   So the invitation went out, successfully, to a Nigerian stranger,
+   and we paid for it. That is the 21 Lotanna reported, and it is
+   worse than them simply failing.
+
+   phoneFull keeps the number as the host gave it, +44 and all, and
+   the + tells normalizePhone the country was stated rather than
+   guessed. Falling back to `phone` means nothing changes for the
+   several hundred Nigerian guests already in the database - no
+   backfill, no migration of existing rows, no risk to the event on
+   the 22nd.
+------------------------------------------------------------------ */
+const dial = (g: { phoneFull?: string | null; phone?: string | null }) =>
+  (g.phoneFull || g.phone || "").trim();
 
 export async function POST(req: Request) {
   /* Of every route here this is the only one where an attempt costs
@@ -84,17 +114,25 @@ export async function POST(req: Request) {
   /* ---- who still needs sending ---- */
   const all = (await prisma.guest.findMany({
     where: { eventId: event.id, deletedAt: null, ...GUESTS_ONLY },
-    select: { id: true, name: true, phone: true, passId: true, waStatus: true },
+    select: { id: true, name: true, phone: true, phoneFull: true, passId: true, waStatus: true },
     orderBy: { createdAt: "asc" },
   })) as Row[];
 
   const alreadyOk = (s: string) =>
     s === "sent" || s === "delivered" || s === "read";
 
-  const withPhone = all.filter((g) => normalizePhone(g.phone));
+  const withPhone = all.filter((g) => normalizePhone(dial(g)));
   const noPhone = all.length - withPhone.length;
   const done = withPhone.filter((g) => alreadyOk(g.waStatus));
   const pending = withPhone.filter((g) => !alreadyOk(g.waStatus));
+
+  /* how many of these are going abroad - the host should see it before
+     they press send, because a UK message is not priced like a
+     Nigerian one and 21 of them is a number worth knowing in advance */
+  const international = withPhone.filter((g) => {
+    const n = normalizePhone(dial(g));
+    return n ? !n.startsWith("234") : false;
+  }).length;
 
   /* ---- Meta's rolling 24h window ---- */
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -115,6 +153,7 @@ export async function POST(req: Request) {
       total: all.length,
       withPhone: withPhone.length,
       noPhone,
+      international,
       alreadySent: done.length,
       pending: pending.length,
       sentLast24h,
@@ -149,7 +188,7 @@ export async function POST(req: Request) {
 
     try {
       const r = await sendTemplate({
-        to: g.phone || "",
+        to: dial(g),
         template: TEMPLATE,
         lang: LANG,
         imageUrl: cardUrl,
@@ -190,7 +229,7 @@ export async function POST(req: Request) {
       failed++;
       errors.push({
         name: g.name,
-        phone: g.phone || "",
+        phone: dial(g),
         error: e instanceof Error ? e.message : "Unknown error",
       });
     }
@@ -207,6 +246,7 @@ export async function POST(req: Request) {
     remaining,
     done: remaining === 0,
     noPhone,
+    international,
     alreadySent: done.length + sent,
     sentLast24h: sentLast24h + sent,
     headroom: Math.max(0, headroom - sent),
@@ -236,7 +276,7 @@ export async function GET(req: Request) {
 
   const guests = await prisma.guest.findMany({
     where: { eventId: event.id, deletedAt: null, ...GUESTS_ONLY },
-    select: { phone: true, waStatus: true, rsvpAnswer: true },
+    select: { phone: true, phoneFull: true, waStatus: true, rsvpAnswer: true },
   });
 
   /* counted separately so the host can see vendors are deliberately
@@ -245,12 +285,24 @@ export async function GET(req: Request) {
     where: { eventId: event.id, deletedAt: null, isVendor: true },
   });
 
-  const counts = { sent: 0, delivered: 0, read: 0, failed: 0, pending: 0, noPhone: 0 };
+  const counts = {
+    sent: 0,
+    delivered: 0,
+    read: 0,
+    failed: 0,
+    pending: 0,
+    noPhone: 0,
+    international: 0,
+  };
+
   for (const g of guests) {
-    if (!normalizePhone(g.phone)) {
+    const n = normalizePhone(dial(g));
+    if (!n) {
       counts.noPhone++;
       continue;
     }
+    if (!n.startsWith("234")) counts.international++;
+
     switch (g.waStatus) {
       case "sent":
         counts.sent++;
