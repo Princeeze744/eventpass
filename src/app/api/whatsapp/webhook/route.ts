@@ -182,6 +182,12 @@ export async function POST(req: Request) {
           const from = normalizePhone(String(m?.from || ""));
           if (!from) continue;
 
+          /* Meta always gives the sender in full international form, so
+             this is the one number in the whole flow we can be certain
+             about. Kept with a plus so everything downstream reads it as
+             "country stated" rather than guessing at it. */
+          const fromE164 = `+${from}`;
+
           let label = "";
           let typed = false;
 
@@ -217,31 +223,88 @@ export async function POST(req: Request) {
           /* neither matched, or both did - say nothing rather than guess */
           if (yes === no) continue;
 
-          /* match the guest by the last 10 digits, so stored formats
-             like 0803..., +234803... and 234803... all find each other */
-          const tail = from.slice(-10);
-          const candidates = await prisma.guest.findMany({
-            /* crew are never sent a guest invitation, so a message from a
-               vendor's number is not an RSVP - matching one would record
-               an answer nobody gave and reply with a guest confirmation */
-            where: { deletedAt: null, isVendor: false, phone: { not: null } },
-            select: { id: true, phone: true, waSentAt: true },
+          /* ----------------------------------------------------------
+             Finding the guest who sent this.
+
+             The full number first, exactly. Then the ten-digit key as
+             a fallback, which is how every guest stored before the
+             phoneFull column existed is found.
+
+             Two queries rather than one OR, and in this order, on
+             purpose: a tail match is a weaker claim than a full match.
+             The last ten digits of a British number and of a Nigerian
+             one can be identical, so if an exact international match
+             exists it must win - otherwise a guest in London taps
+             "I'll be there" and we record the RSVP against a stranger
+             in Lagos, then send that stranger somebody else's
+             confirmation.
+
+             This also replaced loading 2,000 guest rows into memory on
+             every single incoming message and scanning them by hand.
+          ---------------------------------------------------------- */
+          const pick = {
+            id: true,
+            name: true,
+            phone: true,
+            phoneFull: true,
+            status: true,
+            eventId: true,
+          } as const;
+
+          /* crew are never sent a guest invitation, so a message from a
+             vendor's number is not an RSVP - matching one would record
+             an answer nobody gave and reply with a guest confirmation */
+          const base = { deletedAt: null, isVendor: false } as const;
+
+          let match = await prisma.guest.findFirst({
+            where: { ...base, phoneFull: fromE164 },
             orderBy: { waSentAt: "desc" },
-            take: 2000,
+            select: pick,
           });
 
-          const match = candidates.find(
-            (g) => (normalizePhone(g.phone) || "").slice(-10) === tail
-          );
+          if (!match) {
+            match = await prisma.guest.findFirst({
+              where: { ...base, phone: from.slice(-10) },
+              orderBy: { waSentAt: "desc" },
+              select: pick,
+            });
+          }
+
           if (!match) continue;
+
+          /* ----------------------------------------------------------
+             THE GATE BUG.
+
+             This used to record rsvpAnswer and stop there. A guest who
+             tapped "I'll be there" was still sitting at status
+             "pending" - so on the night, the scanner refused them.
+             They had done exactly what they were asked to do, in
+             writing, and were turned away at the door in front of
+             other guests while somebody went to find the host.
+
+             Answering yes IS the confirmation. There is nothing else
+             the guest could possibly do.
+
+             Only pending is promoted. If a host has deliberately
+             declined somebody, a tap on an old invitation must not let
+             them back in - the host's decision outranks the button.
+          ---------------------------------------------------------- */
+          const data: Record<string, unknown> = {
+            rsvpAnswer: yes ? "yes" : "no",
+            ...(no ? { declinedAt: new Date() } : { declinedAt: null }),
+          };
+
+          if (yes && match.status === "pending") data.status = "approved";
+
+          /* the guest has just messaged us from their real number, so we
+             now know it in full - repair the row for free, which is what
+             makes every future message to them go to the right phone */
+          if (!match.phoneFull) data.phoneFull = fromE164;
 
           const updated = await prisma.guest.update({
             where: { id: match.id },
-            data: {
-              rsvpAnswer: yes ? "yes" : "no",
-              ...(no ? { declinedAt: new Date() } : { declinedAt: null }),
-            },
-            select: { name: true, phone: true, eventId: true },
+            data,
+            select: { name: true, phoneFull: true, eventId: true },
           });
 
           /* ---------- courtesy reply ----------
@@ -264,7 +327,13 @@ export async function POST(req: Request) {
                 .split(/\s+/)[0];
 
               await sendText({
-                to: updated.phone || from,
+                /* NOT the ten-digit key. That key for a British guest is
+                   ten digits beginning with 7, which normalizePhone would
+                   have rebuilt into a Nigerian number - so the reply to a
+                   guest in London went to a stranger in Lagos, and we paid
+                   for it. fromE164 is the number Meta just told us this
+                   message came from, so it is always right. */
+                to: updated.phoneFull || fromE164,
                 body: confirmationText({
                   firstName,
                   attending: yes,
