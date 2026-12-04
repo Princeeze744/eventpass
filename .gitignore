@@ -78,3 +78,5 @@ whichtable.mjs
 unseated.mjs
 .vercel
 .env*
+
+intlcheck.mjs
