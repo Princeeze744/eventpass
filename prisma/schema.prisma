@@ -179,6 +179,7 @@ model Guest {
   phone        String?
   phoneFull    String?
   waRemindedAt DateTime?
+  waSoonAt     DateTime?
   email        String?
   category     String    @default("Guest")
   tier         String    @default("Guest")
