@@ -6,7 +6,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import { EventNav, Crumbs } from "@/components/Nav";
-import { ShieldCheck, RefreshCw, Loader2, Trash2, RotateCcw, Pencil, X, Check } from "lucide-react";
+import { ShieldCheck, RefreshCw, Loader2, Trash2, RotateCcw, Pencil, X, Check, AlertTriangle } from "lucide-react";
 import ImportPanel from "@/components/ImportPanel";
 
 type G = {
@@ -14,6 +14,44 @@ type G = {
   partySize: number; tier: string; table: string; status: string; rsvpAnswer?: string;
   checkedInOnline: boolean; checkedIn: boolean; deletedAt?: string | null;
 };
+
+/* ------------------------------------------------------------------
+   One rule applied to every write on this page: read the response.
+
+   Every function here used to do `await fetch(...)` and then carry on
+   as though it had worked - close the dialog, clear the selection,
+   reload the list. A rejected request looked exactly like a successful
+   one. The reload then redrew the old value, which reads as "it saved
+   and then changed back", so nobody reports it as a failure.
+
+   The edit dialog was the dangerous one. Two guests on one event
+   cannot share a phone number - the database enforces it - so
+   correcting a guest's number to one already on the list is refused.
+   The dialog closed anyway. The host believed the number was fixed,
+   and the invitation kept going to the old one.
+------------------------------------------------------------------ */
+async function postJson(url: string, body: unknown): Promise<{ ok: boolean; data: any; error: string }> {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return { ok: true, data, error: "" };
+    return {
+      ok: false,
+      data,
+      error: data?.error || (res.status === 401 || res.status === 403
+        ? "Your admin key was not accepted. Reload the page and enter it again."
+        : res.status === 429
+        ? "Too many requests in a row. Give it a moment and try again."
+        : `That did not go through (error ${res.status}).`),
+    };
+  } catch {
+    return { ok: false, data: {}, error: "Could not reach the server. Check your connection." };
+  }
+}
 
 export default function EventAdmin() {
   const params = useParams();
@@ -25,11 +63,13 @@ export default function EventAdmin() {
   const [title, setTitle] = useState("");
   const [guests, setGuests] = useState<G[]>([]);
   const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | "pending" | "approved" | "declined" | "checkedin" | "trash">("all");
   const [selected, setSelected] = useState<string[]>([]);
   const [editing, setEditing] = useState<G | null>(null);
+  const [editErr, setEditErr] = useState("");
 
   const load = useCallback(async (k: string) => {
     const res = await fetch("/api/e/guests", {
@@ -44,16 +84,8 @@ export default function EventAdmin() {
     return true;
   }, [slug]);
 
-  useEffect(() => {
-    if (tried) return;
-    setTried(true);
-    const saved = typeof window !== "undefined" ? sessionStorage.getItem(`sb_admin_${slug}`) : null;
-    if (saved) {
-      setKey(saved);
-      load(saved).then((ok) => { if (ok) setUnlocked(true); });
-    }
-  }, [tried, slug, load]);
-
+  /* one mount effect. There were two identical copies of this, and the
+     second was dead code - `tried` is already true by the time it runs. */
   useEffect(() => {
     if (tried) return;
     setTried(true);
@@ -74,33 +106,34 @@ export default function EventAdmin() {
 
   async function manage(action: string, ids: string[], extra: Record<string, unknown> = {}) {
     setBusy(true);
-    await fetch("/api/e/manage", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slug, adminKey: key, action, ids, ...extra }),
-    });
+    setErr("");
+    const r = await postJson("/api/e/manage", { slug, adminKey: key, action, ids, ...extra });
     setBusy(false);
+    if (!r.ok) {
+      /* keep the selection so the host can try again without
+         re-ticking every box */
+      setErr(r.error);
+      return;
+    }
     setSelected([]);
     load(key);
   }
 
   async function setStatus(id: string, status: string) {
-    await fetch("/api/e/status", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slug, adminKey: key, id, status }),
-    });
+    setErr("");
+    const r = await postJson("/api/e/status", { slug, adminKey: key, id, status });
+    if (!r.ok) { setErr(r.error); return; }
     load(key);
   }
 
   async function checkIn(g: G, undo = false) {
     setBusy(true);
-    await fetch("/api/e/status", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slug, adminKey: key, id: g.id, action: undo ? "undoCheckIn" : "checkIn" }),
+    setErr("");
+    const r = await postJson("/api/e/status", {
+      slug, adminKey: key, id: g.id, action: undo ? "undoCheckIn" : "checkIn",
     });
     setBusy(false);
+    if (!r.ok) { setErr(`${g.name}: ${r.error}`); return; }
     setMsg(undo ? `${g.name} check-in reversed.` : `${g.name} checked in.`);
     load(key);
   }
@@ -111,14 +144,11 @@ export default function EventAdmin() {
     const note = window.prompt(`Send a reminder to ${live.length} approved guests. Add a short note (optional):`, "");
     if (note === null) return;
     setBusy(true);
-    const res = await fetch("/api/e/manage", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slug, adminKey: key, action: "remindAll", ids: [], note }),
-    });
-    const d = await res.json();
+    setErr("");
+    const r = await postJson("/api/e/manage", { slug, adminKey: key, action: "remindAll", ids: [], note });
     setBusy(false);
-    setMsg(res.ok ? `Reminder sent to ${d.sent} guests.` : d.error || "Could not send reminders.");
+    if (!r.ok) { setErr(r.error); return; }
+    setMsg(`Reminder sent to ${r.data.sent} guests.`);
   }
 
   async function sendPass(g: G) {
@@ -129,32 +159,46 @@ export default function EventAdmin() {
       target = typed.trim();
     }
     setBusy(true);
-    const res = await fetch("/api/e/status", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slug, adminKey: key, id: g.id, action: "sendPass", email: target }),
+    setErr("");
+    const r = await postJson("/api/e/status", {
+      slug, adminKey: key, id: g.id, action: "sendPass", email: target,
     });
-    const d = await res.json();
     setBusy(false);
-    setMsg(res.ok ? `Pass sent to ${d.sent}` : d.error || "Could not send.");
+    if (!r.ok) { setErr(`${g.name}: ${r.error}`); return; }
+    setMsg(`Pass sent to ${r.data.sent}`);
     load(key);
   }
 
+  /* ----------------------------------------------------------------
+     The one that mattered. On failure the dialog now stays open with
+     the reason on it, and the host's typing is still in the boxes.
+  ---------------------------------------------------------------- */
   async function saveEdit() {
     if (!editing) return;
     setBusy(true);
-    await fetch("/api/e/manage", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        slug, adminKey: key, action: "edit", id: editing.id,
-        name: editing.name, phone: editing.phone || "", email: editing.email || "", tier: editing.tier,
-        table: editing.table, partySize: editing.partySize,
-      }),
+    setEditErr("");
+
+    const r = await postJson("/api/e/manage", {
+      slug, adminKey: key, action: "edit", id: editing.id,
+      name: editing.name, phone: editing.phone || "", email: editing.email || "", tier: editing.tier,
+      table: editing.table, partySize: editing.partySize,
     });
+
     setBusy(false);
+
+    if (!r.ok) {
+      setEditErr(r.error);
+      return;
+    }
+
     setEditing(null);
+    setMsg(`${editing.name} saved.`);
     load(key);
+  }
+
+  function openEdit(g: G) {
+    setEditErr("");
+    setEditing(g);
   }
 
   useEffect(() => {
@@ -228,6 +272,14 @@ export default function EventAdmin() {
           <a href={`/e/${slug}/vendors`} className="flex items-center gap-2 rounded-full border border-[#c9a227]/40 px-5 py-2.5 text-[10px] uppercase tracking-[0.15em] text-[#c9a227] font-[family-name:var(--font-sans)]">Vendors</a>
           <a href={`/e/${slug}/seating`} className="flex items-center gap-2 rounded-full border border-[#c9a227]/40 px-5 py-2.5 text-[10px] uppercase tracking-[0.15em] text-[#c9a227] font-[family-name:var(--font-sans)]">Seating plan</a>
         </div>
+
+        {err && (
+          <p className="mt-4 flex items-start gap-2 rounded-2xl border border-red-500/30 bg-red-500/[0.07] px-5 py-3 text-[12px] text-red-300 font-[family-name:var(--font-sans)]">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="flex-1">{err}</span>
+            <button onClick={() => setErr("")} className="shrink-0 text-red-300/60"><X className="h-3.5 w-3.5" /></button>
+          </p>
+        )}
 
         {msg && <p className="mt-4 rounded-2xl border border-[#c9a227]/25 bg-[#c9a227]/[0.07] px-5 py-3 text-[12px] text-[#c9a227] font-[family-name:var(--font-sans)]">{msg}</p>}
 
@@ -313,9 +365,9 @@ export default function EventAdmin() {
                           {g.checkedIn && <button onClick={() => checkIn(g, true)} disabled={busy} className="rounded-full border border-white/20 px-3 py-1 text-[10px] text-white/50">Undo check-in</button>}
                           {g.status !== "declined" && <button onClick={() => setStatus(g.id, "declined")} className="rounded-full border border-red-500/40 px-3 py-1 text-[10px] text-red-400">Decline</button>}
                           <button onClick={() => sendPass(g)} disabled={busy} className={`rounded-full border px-3 py-1 text-[10px] font-[family-name:var(--font-sans)] ${g.passSentAt ? "border-emerald-500/30 text-emerald-400/70" : "border-[#c9a227]/40 text-[#c9a227]"}`}>
-                            {g.passSentAt ? "Sent \u2713" : "Send pass"}
+                            {g.passSentAt ? "Sent ✓" : "Send pass"}
                           </button>
-                          <button onClick={() => setEditing(g)} className="sb-ghost px-3 py-1 text-[10px] text-white/55"><Pencil className="h-3 w-3" /></button>
+                          <button onClick={() => openEdit(g)} className="sb-ghost px-3 py-1 text-[10px] text-white/55"><Pencil className="h-3 w-3" /></button>
                         </>
                       )}
                     </div>
@@ -330,11 +382,11 @@ export default function EventAdmin() {
 
       <AnimatePresence>
         {editing && (
-          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-5 backdrop-blur-sm">
-            <motion.div initial={{ opacity: 0, y: 26, scale: 0.97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0 }} className="w-full max-w-[440px] sb-panel p-6">
+          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-5 py-8 backdrop-blur-sm">
+            <motion.div initial={{ opacity: 0, y: 26, scale: 0.97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0 }} className="max-h-full w-full max-w-[440px] overflow-y-auto sb-panel p-6">
               <div className="flex items-start justify-between">
                 <h3 className="font-[family-name:var(--font-serif)] text-3xl text-[#c9a227]">Edit guest</h3>
-                <button onClick={() => setEditing(null)} className="rounded-full border border-white/10 p-2 text-white/50"><X className="h-4 w-4" /></button>
+                <button onClick={() => { setEditing(null); setEditErr(""); }} className="rounded-full border border-white/10 p-2 text-white/50"><X className="h-4 w-4" /></button>
               </div>
 
               <label className="mt-5 block text-[10px] uppercase tracking-[0.25em] text-white/40 font-[family-name:var(--font-sans)]">Name</label>
@@ -342,6 +394,9 @@ export default function EventAdmin() {
 
               <label className="mt-4 block text-[10px] uppercase tracking-[0.25em] text-white/40 font-[family-name:var(--font-sans)]">Phone</label>
               <input value={editing.phone || ""} onChange={(e) => setEditing({ ...editing, phone: e.target.value })} className={`mt-2 ${inp}`} />
+              <p className="mt-1.5 text-[10.5px] text-white/30 font-[family-name:var(--font-sans)]">
+                Outside Nigeria, include the country code: +44 7700 900123
+              </p>
 
               <label className="mt-4 block text-[10px] uppercase tracking-[0.25em] text-white/40 font-[family-name:var(--font-sans)]">Email</label>
               <input value={editing.email || ""} onChange={(e) => setEditing({ ...editing, email: e.target.value })} placeholder="guest@email.com" className={`mt-2 ${inp}`} />
@@ -364,11 +419,19 @@ export default function EventAdmin() {
                 ))}
               </div>
 
+              {/* the dialog no longer lies about having saved */}
+              {editErr && (
+                <p className="mt-5 flex items-start gap-2 rounded-2xl border border-red-500/35 bg-red-500/[0.08] px-4 py-3 text-[12px] leading-relaxed text-red-300 font-[family-name:var(--font-sans)]">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{editErr}</span>
+                </p>
+              )}
+
               <div className="mt-6 flex gap-3">
                 <button onClick={saveEdit} disabled={busy} className="flex min-h-[48px] flex-1 items-center justify-center gap-2 sb-btn text-[11px] uppercase tracking-[0.2em] font-semibold text-[#080807] font-[family-name:var(--font-sans)] disabled:opacity-60">
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <><Check className="h-4 w-4" /> Save</>}
                 </button>
-                <button onClick={() => { const id = editing.id; setEditing(null); manage("trash", [id]); }} className="flex items-center gap-2 rounded-full border border-red-500/40 px-5 text-[10px] uppercase text-red-400 font-[family-name:var(--font-sans)]">
+                <button onClick={() => { const id = editing.id; setEditing(null); setEditErr(""); manage("trash", [id]); }} className="flex items-center gap-2 rounded-full border border-red-500/40 px-5 text-[10px] uppercase text-red-400 font-[family-name:var(--font-sans)]">
                   <Trash2 className="h-3.5 w-3.5" /> Remove
                 </button>
               </div>
